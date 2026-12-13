@@ -12,7 +12,6 @@ internal static class Program {
   ApplicationConfiguration.Initialize(); var warning=Diagnostics.Begin(args.Contains("--recovered")); Application.Run(new Tray(warning));
  }
 }
-record MonitorState(uint Low, int High, uint Id, bool Enabled);
 static class Display {
  [StructLayout(LayoutKind.Sequential)] struct Luid { public uint Low; public int High; }
  [StructLayout(LayoutKind.Sequential)] struct Source { public Luid Adapter; public uint Id, Mode, Status; }
@@ -25,12 +24,59 @@ static class Display {
  [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
  [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint paths, [Out] PathInfo[] pathInfo, ref uint modes, [Out] ModeInfo[] modeInfo, IntPtr topology);
  [DllImport("user32.dll", EntryPoint="DisplayConfigGetDeviceInfo")] static extern int GetInfo(ref Color info);
- [DllImport("user32.dll", EntryPoint="DisplayConfigSetDeviceInfo")] static extern int SetInfo(ref SetState state);
- public static List<MonitorState> Get() {
-  int rc=GetDisplayConfigBufferSizes(2,out var p,out var m); if(rc!=0) throw new Exception($"ディスプレイの取得に失敗しました (エラー {rc})。");
-  var paths=new PathInfo[p]; var modes=new ModeInfo[m]; rc=QueryDisplayConfig(2,ref p,paths,ref m,modes,IntPtr.Zero); if(rc!=0) throw new Exception($"ディスプレイの取得に失敗しました (エラー {rc})。");
-  var list=new List<MonitorState>(); foreach(var path in paths.Take((int)p)) { var t=path.Target; var c=new Color { Header=new Header {Type=15,Size=(uint)Marshal.SizeOf<Color>(),Adapter=t.Adapter,Id=t.Id} }; rc=GetInfo(ref c); if(rc!=0) throw new Exception($"HDR状態の取得に失敗しました (エラー {rc})。Windows 11 24H2以降が必要です。"); if((c.Value & 16)!=0) list.Add(new(t.Adapter.Low,t.Adapter.High,t.Id,(c.Value & 32)!=0)); } return list.DistinctBy(x=>(x.Low,x.High,x.Id)).ToList();
+ [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+ struct TargetName
+ {
+  public Header Header;
+  public uint Flags, Technology;
+  public ushort EdidManufacturer, EdidProduct;
+  public uint Connector;
+  [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string FriendlyName;
+  [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DevicePath;
  }
+ [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")]
+ static extern int GetTargetName(ref TargetName name);
+ [DllImport("user32.dll", EntryPoint="DisplayConfigSetDeviceInfo")] static extern int SetInfo(ref SetState state);
+ public static List<MonitorState> Get()
+ {
+  const uint onlyActivePaths = 2;
+  const int insufficientBuffer = 122;
+  for (var attempt = 0; attempt < 3; attempt++)
+  {
+   var rc = GetDisplayConfigBufferSizes(onlyActivePaths, out var pathCount, out var modeCount);
+   if (rc != 0)
+    throw new InvalidOperationException($"ディスプレイの取得に失敗しました (エラー {rc})。");
+
+   var paths = new PathInfo[pathCount];
+   var modes = new ModeInfo[modeCount];
+   rc = QueryDisplayConfig(onlyActivePaths, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero);
+   if (rc == insufficientBuffer)
+    continue;
+   if (rc != 0)
+    throw new InvalidOperationException($"ディスプレイの取得に失敗しました (エラー {rc})。");
+
+   var result = new List<MonitorState>();
+   foreach (var path in paths.Take((int)pathCount))
+   {
+    var target = path.Target;
+    var color = new Color { Header = new Header { Type = 15, Size = (uint)Marshal.SizeOf<Color>(), Adapter = target.Adapter, Id = target.Id } };
+    rc = GetInfo(ref color);
+    if (rc != 0)
+     throw new InvalidOperationException($"HDR状態の取得に失敗しました (エラー {rc})。Windows 11 24H2以降が必要です。");
+    if ((color.Value & 16) != 0)
+     result.Add(new(target.Adapter.Low, target.Adapter.High, target.Id, (color.Value & 32) != 0, ReadDevicePath(target)));
+   }
+   return result.DistinctBy(monitor => (monitor.Low, monitor.High, monitor.Id)).ToList();
+  }
+  throw new InvalidOperationException("ディスプレイ構成が変わったため、情報を取得できません。");
+ }
+
+ private static string? ReadDevicePath(Target target)
+ {
+  var name = new TargetName { Header = new Header { Type = 2, Size = (uint)Marshal.SizeOf<TargetName>(), Adapter = target.Adapter, Id = target.Id } };
+  return GetTargetName(ref name) == 0 && !string.IsNullOrWhiteSpace(name.DevicePath) ? name.DevicePath : null;
+ }
+
  public static void Set(MonitorState s, bool enabled) { var state=new SetState {Header=new Header {Type=16,Size=(uint)Marshal.SizeOf<SetState>(),Adapter=new Luid {Low=s.Low,High=s.High},Id=s.Id},Value=enabled?1u:0u}; var rc=SetInfo(ref state); if(rc!=0) throw new Exception($"HDRの切り替えに失敗しました (ディスプレイ {s.Id}, エラー {rc})。"); }
 }
 sealed class Tray : ApplicationContext {
@@ -156,26 +202,14 @@ sealed class Tray : ApplicationContext {
   {
    var saved = JsonSerializer.Deserialize<List<MonitorState>>(File.ReadAllText(statePath))
        ?? throw new InvalidDataException("保存した設定を読み取れません。");
-   var active = Display.Get().ToDictionary(monitor => (monitor.Low, monitor.High, monitor.Id));
-   var remaining = new List<MonitorState>();
-   foreach (var original in saved)
+   var remaining = saved;
+   const int lastAttempt = 4;
+   for (var attempt = 0; attempt <= lastAttempt && remaining.Count > 0; attempt++)
    {
-    if (!active.TryGetValue((original.Low, original.High, original.Id), out var current))
-    {
-     remaining.Add(original);
-     continue;
-    }
-
-    try
-    {
-     if (current.Enabled != original.Enabled)
-      Display.Set(current, original.Enabled);
-    }
-    catch (Exception e)
-    {
-     remaining.Add(original);
-     Diagnostics.Log("HDR復元エラー: " + e.Message);
-    }
+    if (attempt > 0)
+     Thread.Sleep(250);
+    remaining = HdrRestoration.CheckAndApply(remaining, Display.Get, Display.Set,
+        apply: attempt < lastAttempt, Diagnostics.Log);
    }
 
    if (remaining.Count == 0)

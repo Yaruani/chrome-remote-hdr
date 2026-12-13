@@ -11,10 +11,14 @@ Chrome Remote Desktopの接続に合わせてHDRを切り替えるWindows常駐�
 - Windows 11 24H2以降
 - リモート接続を受ける側のPCにセットアップしたChrome Remote Desktop
 - HDR切り替えにはHDR対応ディスプレイ
-- ビルドには [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
-- ビルド済みのアプリを起動するだけなら、PCのアーキテクチャに合った .NET 8 Windows Desktop Runtime
+- ビルドには [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
+- ランタイムを同梱しないビルドを起動するには、PCのアーキテクチャに合った .NET 10 Windows Desktop Runtime。ランタイム同梱版は別途インストール不要。
 
-## ビルド
+## ZIP版の使い方
+
+[Releases](https://github.com/Yaruani/chrome-remote-hdr/releases/latest) から Windows x64 用の `ChromeRemoteHDR-v*-win-x64.zip` を取得し、すべて展開してください。ZIP版では本体と終了監視がランタイムを共有します。本体は `app\ChromeRemoteHDR.exe`、任意の終了監視は `app\ExitObserver.exe` です。
+
+## ソースからのビルド
 
 ソースをクローンするか、GitHubの「Code → Download ZIP」から取得して展開します。PowerShellでリポジトリのルートを開き、以下を実行してください。
 
@@ -25,7 +29,7 @@ dotnet publish .\ExitObserver\ExitObserver.csproj -c Release -o .\observer
 
 2行目は、独立した終了監視アプリを使う場合だけ必要です。
 
-## 起動
+## ソースからビルドした場合の起動
 
 1. リモート接続を受ける側のPCで、`app\ChromeRemoteHDR.exe` を起動します。接続を始める前に起動してください。
 2. 通知領域のアイコンを右クリックし、必要に応じて「Windowsログイン時に起動」を有効にします。
@@ -42,6 +46,7 @@ EXEは出力先フォルダー内のDLLやJSONと一緒に使ってください�
 - running.json は正常終了を確認するための実行中の記録です。正常終了時に削除します。強制終了や電源断では残ることがあります。
 - 本体の予期しない終了を監視プロセスが検出した場合、記録して一度だけ本体を再起動します。再起動後の連続停止を無制限に再起動しません。Windows終了や電源断では監視プロセスも止まるため、次のログイン時に記録を確認します。
 - 記録や通知は保存先の書き込み失敗、電源断、監視プロセス自体の終了などで残せない場合があります。理由を特定できない終了は「終了状態不明」と表示します。
+- 接続時にモニターのデバイスパスを取得できた場合、切断時に同じパスの画面を照合します。ドライバー更新などでアダプターIDが変わっても、同じパスの画面が1台だけなら復元できます。パスのない旧記録にはアダプターIDと出力IDを使います。復元先を特定できない場合や設定を確認できない場合は記録を残します。
 - 復元待ちが残った場合は、メニューの「保存されたHDR設定を復元」を使ってください。アプリの再起動だけでは自動復元しません。
 
 ## 独立した終了監視アプリ
